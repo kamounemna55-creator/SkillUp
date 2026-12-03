@@ -4,6 +4,9 @@ const CONTEXT_LIMIT = 20000
 const providerTimeout = 30000
 const zaiChatUrl = 'https://api.z.ai/api/paas/v4/chat/completions'
 const zaiFreeModel = 'glm-4.7-flash'
+const geminiChatUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
+const geminiModel = /^gemini-[a-z0-9.-]+$/
+const googleHost = /(^|\.)(googleapis\.com|google\.com|ai\.google\.dev)$/
 
 const instructions = `Tu es le tuteur pédagogique de SkillUp. Aide les élèves à comprendre leurs cours, principalement l’informatique. Réponds dans la langue de la dernière question. Ajuste le niveau à celui de l’élève, explique les erreurs de programmation et compare les technologies avec leurs avantages et limites. Présente les étapes et donne un court exemple quand il aide à comprendre. Utilise Markdown pour les titres, listes et blocs de code. Propose des explications adaptées aussi aux adolescents. Évite de collecter des données personnelles ou de demander des secrets. Pour les sujets dangereux, reste dans un cadre éducatif sûr. Signale une incertitude et demande une précision si la question est ambiguë.`
 
@@ -23,21 +26,21 @@ export function readProviderConfig(env) {
   const url = address && URL.canParse(address) ? new URL(address) : null
   const hostname = url?.hostname.replace(/\.$/, '') ?? ''
 
-  if (/gemini/i.test(model ?? '') || /^(gemini|google|vertex)/i.test(provider ?? '') ||
-    /(^|\.)(googleapis\.com|google\.com|ai\.google\.dev)$/.test(hostname)) {
-    return { error: 'PROVIDER_INCOMPATIBLE' }
-  }
-
   const missing = Object.entries({ AI_PROVIDER: provider, AI_API_URL: address, AI_MODEL: model, AI_API_KEY: apiKey })
     .filter(([, value]) => !value).map(([name]) => name)
   if (missing.length) return { error: 'CONFIG_MISSING', missing }
 
-  if (!['zai', 'chat-completions', 'azure-chat-completions'].includes(provider) || url?.protocol !== 'https:' ||
+  if (!['zai', 'gemini', 'chat-completions', 'azure-chat-completions'].includes(provider) || url?.protocol !== 'https:' ||
     url.username || url.password || url.search || url.hash || !url.pathname.endsWith('/chat/completions')) {
     return { error: 'CONFIG_INVALID' }
   }
   // La route standard héberge aussi des modèles payants. SkillUp n’envoie que le modèle gratuit sélectionné.
   if ((provider === 'zai' || hostname === 'api.z.ai') && (provider !== 'zai' || url.href !== zaiChatUrl || model !== zaiFreeModel)) {
+    return { error: 'CONFIG_INVALID' }
+  }
+  // Gemini n’est accepté que via l’endpoint compatible OpenAI de Google AI Studio (pas Vertex AI).
+  if ((provider === 'gemini' || googleHost.test(hostname) || /gemini/i.test(model)) &&
+    (provider !== 'gemini' || url.href !== geminiChatUrl || !geminiModel.test(model))) {
     return { error: 'CONFIG_INVALID' }
   }
 
@@ -67,12 +70,22 @@ async function providerError(response, provider) {
     if (error instanceof SyntaxError) return null
     throw error
   })
-  const code = String(body?.error?.code ?? body?.code ?? '').toLowerCase()
+  // Gemini peut renvoyer l’erreur dans un tableau : [{ error: { ... } }].
+  const err = Array.isArray(body) ? body[0]?.error : body?.error
+  const code = String(err?.code ?? body?.code ?? '').toLowerCase()
   if (provider === 'zai') {
     if (code === '1301') return new AssistantError('CONTENT_FILTERED', 422)
     if (['1211', '1212', '1221', '1222'].includes(code)) return new AssistantError('MODEL_UNAVAILABLE', 502)
     if (['1311', '1315'].includes(code)) return new AssistantError('ACCESS_DENIED', 502)
     if (code === '1305') return new AssistantError('PROVIDER_ERROR', 502)
+  }
+  if (provider === 'gemini') {
+    // Une clé invalide renvoie 400 (API_KEY_INVALID), pas 401.
+    const text = JSON.stringify(err ?? '').toLowerCase()
+    if (text.includes('api_key_invalid') || text.includes('api key not valid')) return new AssistantError('KEY_INVALID', 502)
+    if (err?.status === 'RESOURCE_EXHAUSTED') return new AssistantError('QUOTA_EXCEEDED', 429)
+    if (err?.status === 'PERMISSION_DENIED') return new AssistantError('ACCESS_DENIED', 502)
+    if (err?.status === 'NOT_FOUND') return new AssistantError('MODEL_UNAVAILABLE', 502)
   }
   if (response.status === 401 || ['invalid_api_key', 'invalidsubscriptionkey'].includes(code)) {
     return new AssistantError('KEY_INVALID', 502)
@@ -89,13 +102,18 @@ async function providerError(response, provider) {
   return new AssistantError('PROVIDER_ERROR', 502)
 }
 
+function generationOptions(provider) {
+  if (provider === 'zai') return { max_tokens: 1600, thinking: { type: 'disabled' } }
+  // Le raisonnement ne peut pas être désactivé sur Gemini 3 : on le réduit au minimum utile.
+  if (provider === 'gemini') return { max_tokens: 1600, reasoning_effort: 'low' }
+  return { max_completion_tokens: 1600 }
+}
+
 export async function requestAnswer(config, { question, history }, { signal, request = fetch, timeout = providerTimeout }) {
   const deadline = AbortSignal.timeout(timeout)
   const auth = config.provider === 'azure-chat-completions'
     ? { 'api-key': config.apiKey } : { Authorization: `Bearer ${config.apiKey}` }
-  const generation = config.provider === 'zai'
-    ? { max_tokens: 1600, thinking: { type: 'disabled' } }
-    : { max_completion_tokens: 1600 }
+  const generation = generationOptions(config.provider)
   const messages = [{ role: 'system', content: instructions }, ...history.flatMap((turn) => [
     { role: 'user', content: turn.question }, { role: 'assistant', content: turn.answer },
   ]), { role: 'user', content: question }]

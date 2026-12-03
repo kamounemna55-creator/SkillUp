@@ -16,6 +16,12 @@ const zaiSettings = {
   AI_API_URL: 'https://api.z.ai/api/paas/v4/chat/completions',
   AI_MODEL: 'glm-4.7-flash',
 }
+const geminiSettings = {
+  ...settings,
+  AI_PROVIDER: 'gemini',
+  AI_API_URL: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+  AI_MODEL: 'gemini-3.8-flash',
+}
 const unavailable = () => { assert.fail('Le test ne doit appeler aucun fournisseur.') }
 const api = '/api/assistant'
 const chatBody = (question, history) => ({
@@ -45,12 +51,13 @@ test('le statut distingue le backend disponible de la configuration et bloque un
     assert.equal((await check.json()).code, 'CONFIG_MISSING')
   })
 
+  // Un modèle Gemini ou un hôte Google n’est accepté qu’avec le profil « gemini ».
   await withServer({ env: { ...settings, AI_MODEL: 'gemini-3.8-flash' }, providerRequest: unavailable }, async (call) => {
-    assert.equal((await (await call('/status')).json()).error, 'PROVIDER_INCOMPATIBLE')
+    assert.equal((await (await call('/status')).json()).error, 'CONFIG_INVALID')
   })
 
   await withServer({ env: { ...settings, AI_API_URL: 'https://aiplatform.googleapis.com./v1/chat/completions' }, providerRequest: unavailable }, async (call) => {
-    assert.equal((await (await call('/status')).json()).error, 'PROVIDER_INCOMPATIBLE')
+    assert.equal((await (await call('/status')).json()).error, 'CONFIG_INVALID')
   })
 })
 
@@ -167,6 +174,52 @@ test('Z.ai utilise max_tokens et traduit les erreurs du modèle, du quota et du 
       assert.equal(upstreamRequest.request.max_tokens, 1600)
       assert.equal(upstreamRequest.request.max_completion_tokens, undefined)
       assert.deepEqual(upstreamRequest.request.thinking, { type: 'disabled' })
+    }
+  })
+})
+
+test('Gemini utilise l’endpoint compatible OpenAI et refuse les configurations hors profil', async () => {
+  for (const overrides of [
+    { AI_MODEL: 'glm-4.7-flash' },
+    { AI_PROVIDER: 'chat-completions' },
+    { AI_API_URL: settings.AI_API_URL },
+    { AI_API_URL: 'https://aiplatform.googleapis.com/v1/chat/completions' },
+  ]) {
+    await withServer({ env: { ...geminiSettings, ...overrides }, providerRequest: unavailable }, async (call) => {
+      assert.equal((await (await call('/status')).json()).error, 'CONFIG_INVALID')
+    })
+  }
+})
+
+test('Gemini utilise max_tokens, un raisonnement réduit et traduit ses erreurs', async () => {
+  const cases = [
+    [400, [{ error: { code: 400, status: 'INVALID_ARGUMENT', message: 'API key not valid. Please pass a valid API key.', details: [{ reason: 'API_KEY_INVALID' }] } }], 'KEY_INVALID'],
+    [429, [{ error: { code: 429, status: 'RESOURCE_EXHAUSTED' } }], 'QUOTA_EXCEEDED'],
+    [403, { error: { code: 403, status: 'PERMISSION_DENIED' } }, 'ACCESS_DENIED'],
+    [404, { error: { code: 404, status: 'NOT_FOUND' } }, 'MODEL_UNAVAILABLE'],
+  ]
+  let current
+  let upstreamRequest
+  const providerRequest = async (url, init) => {
+    upstreamRequest = { url, headers: init.headers, request: JSON.parse(init.body) }
+    return Response.json(current[1], { status: current[0] })
+  }
+
+  await withServer({ env: geminiSettings, providerRequest }, async (call) => {
+    assert.equal((await (await call('/status')).json()).state, 'unverified')
+    for (const entry of cases) {
+      current = entry
+      const response = await call('/chat', chatBody('Une question valide'))
+      const result = await response.json()
+      assert.equal(result.code, entry[2])
+      assert.ok(!JSON.stringify(result).includes(testCredential))
+      assert.equal(upstreamRequest.url, geminiSettings.AI_API_URL)
+      assert.equal(upstreamRequest.headers.Authorization, `Bearer ${testCredential}`)
+      assert.equal(upstreamRequest.request.model, geminiSettings.AI_MODEL)
+      assert.equal(upstreamRequest.request.max_tokens, 1600)
+      assert.equal(upstreamRequest.request.reasoning_effort, 'low')
+      assert.equal(upstreamRequest.request.max_completion_tokens, undefined)
+      assert.equal(upstreamRequest.request.thinking, undefined)
     }
   })
 })
